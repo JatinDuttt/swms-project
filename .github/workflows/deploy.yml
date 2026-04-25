@@ -1,0 +1,159 @@
+name: Deploy Frontend and Backend
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Validate backend syntax
+        working-directory: backend
+        run: node --check server.js
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          REACT_APP_API_BASE_URL: ${{ secrets.REACT_APP_API_BASE_URL }}
+        run: npm run build
+
+      - name: Prepare backend artifact
+        run: |
+          mkdir -p deploy-backend
+          rsync -a --exclude node_modules --exclude .env backend deploy-backend/
+          cp ecosystem.config.cjs deploy-backend/
+
+      - name: Upload backend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-app
+          path: deploy-backend
+
+      - name: Upload frontend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-build
+          path: frontend/build
+
+  deploy-backend:
+    name: Deploy Backend EC2
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download backend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-app
+          path: backend-release
+
+      - name: Copy backend files
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.BACKEND_EC2_HOST }}
+          username: ${{ secrets.BACKEND_EC2_USER }}
+          key: ${{ secrets.BACKEND_EC2_SSH_KEY }}
+          port: ${{ secrets.BACKEND_EC2_PORT || '22' }}
+          source: backend-release/*
+          target: /tmp/swms-backend-release
+          strip_components: 1
+          rm: true
+
+      - name: Publish backend
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.BACKEND_EC2_HOST }}
+          username: ${{ secrets.BACKEND_EC2_USER }}
+          key: ${{ secrets.BACKEND_EC2_SSH_KEY }}
+          port: ${{ secrets.BACKEND_EC2_PORT || '22' }}
+          script_stop: true
+          script: |
+            set -e
+
+            APP_DIR="${{ secrets.BACKEND_EC2_APP_DIR }}"
+            if [ -z "$APP_DIR" ]; then
+              APP_DIR="$HOME/swms-backend"
+            fi
+
+            mkdir -p "$APP_DIR"
+            rsync -a --delete --exclude 'backend/.env' /tmp/swms-backend-release/ "$APP_DIR"/
+
+            cd "$APP_DIR/backend"
+            npm ci --omit=dev
+
+            cd "$APP_DIR"
+            npx pm2 startOrRestart ecosystem.config.cjs --env production
+            npx pm2 save
+
+  deploy-frontend:
+    name: Deploy Frontend EC2
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download frontend artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-build
+          path: frontend-build
+
+      - name: Copy frontend build
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.FRONTEND_EC2_HOST }}
+          username: ${{ secrets.FRONTEND_EC2_USER }}
+          key: ${{ secrets.FRONTEND_EC2_SSH_KEY }}
+          port: ${{ secrets.FRONTEND_EC2_PORT || '22' }}
+          source: frontend-build/*
+          target: /tmp/swms-frontend-build
+          strip_components: 1
+          rm: true
+
+      - name: Publish frontend
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.FRONTEND_EC2_HOST }}
+          username: ${{ secrets.FRONTEND_EC2_USER }}
+          key: ${{ secrets.FRONTEND_EC2_SSH_KEY }}
+          port: ${{ secrets.FRONTEND_EC2_PORT || '22' }}
+          script_stop: true
+          script: |
+            set -e
+
+            WEB_DIR="${{ secrets.FRONTEND_WEB_DIR }}"
+            if [ -z "$WEB_DIR" ]; then
+              WEB_DIR="/var/www/swms"
+            fi
+
+            sudo mkdir -p "$WEB_DIR"
+            sudo rsync -a --delete /tmp/swms-frontend-build/ "$WEB_DIR"/
+            sudo systemctl reload nginx
